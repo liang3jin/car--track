@@ -1,207 +1,210 @@
+import argparse
+from pathlib import Path
+
+import cv2
 import numpy as np
 
 import tracker
 from detector import Detector
-import cv2
 
-if __name__ == '__main__':
 
-    # 根据视频尺寸，填充一个polygon，供撞线计算使用
-    mask_image_temp = np.zeros((1080, 1920), dtype=np.uint8)
+FRAME_SIZE = (960, 540)
+SOURCE_MASK_SIZE = (1920, 1080)
+DEFAULT_CLASSES = ['person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck']
 
-    # 初始化2个撞线polygon
-    list_pts_blue = [[204, 305], [227, 431], [605, 522], [1101, 464], [1900, 601], [1902, 495], [1125, 379], [604, 437],
-                     [299, 375], [267, 289]]
-    ndarray_pts_blue = np.array(list_pts_blue, np.int32)
-    polygon_blue_value_1 = cv2.fillPoly(mask_image_temp, [ndarray_pts_blue], color=1)
-    polygon_blue_value_1 = polygon_blue_value_1[:, :, np.newaxis]
+BLUE_POLYGON = [
+    [204, 305], [227, 431], [605, 522], [1101, 464], [1900, 601],
+    [1902, 495], [1125, 379], [604, 437], [299, 375], [267, 289],
+]
 
-    # 填充第二个polygon
-    mask_image_temp = np.zeros((1080, 1920), dtype=np.uint8)
-    list_pts_yellow = [[181, 305], [207, 442], [603, 544], [1107, 485], [1898, 625], [1893, 701], [1101, 568],
-                       [594, 637], [118, 483], [109, 303]]
-    ndarray_pts_yellow = np.array(list_pts_yellow, np.int32)
-    polygon_yellow_value_2 = cv2.fillPoly(mask_image_temp, [ndarray_pts_yellow], color=2)
-    polygon_yellow_value_2 = polygon_yellow_value_2[:, :, np.newaxis]
+YELLOW_POLYGON = [
+    [181, 305], [207, 442], [603, 544], [1107, 485], [1898, 625],
+    [1893, 701], [1101, 568], [594, 637], [118, 483], [109, 303],
+]
 
-    # 撞线检测用mask，包含2个polygon，（值范围 0、1、2），供撞线计算使用
-    polygon_mask_blue_and_yellow = polygon_blue_value_1 + polygon_yellow_value_2
 
-    # 缩小尺寸，1920x1080->960x540
-    polygon_mask_blue_and_yellow = cv2.resize(polygon_mask_blue_and_yellow, (960, 540))
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description='YOLOv5 detection + DeepSORT tracking vehicle/person counter.'
+    )
+    parser.add_argument('--source', default='./video/test2.mp4', help='video path or camera index')
+    parser.add_argument('--weights', default='./weights/yolov5m.pt', help='YOLOv5 weights path')
+    parser.add_argument('--img-size', type=int, default=640, help='YOLOv5 inference image size')
+    parser.add_argument('--conf-thres', type=float, default=0.3, help='YOLOv5 confidence threshold')
+    parser.add_argument('--iou-thres', type=float, default=0.4, help='YOLOv5 NMS IoU threshold')
+    parser.add_argument(
+        '--classes',
+        nargs='+',
+        default=DEFAULT_CLASSES,
+        help='class names to keep, e.g. car bus truck',
+    )
+    parser.add_argument('--frame-width', type=int, default=FRAME_SIZE[0], help='display/output width')
+    parser.add_argument('--frame-height', type=int, default=FRAME_SIZE[1], help='display/output height')
+    parser.add_argument('--y-offset-ratio', type=float, default=0.6, help='counting point y offset in bbox')
+    parser.add_argument('--show-polygons', action='store_true', help='overlay counting polygons')
+    parser.add_argument('--save-path', default='./output/result.mp4', help='output video path')
+    parser.add_argument('--no-display', action='store_true', help='do not open cv2 preview window')
+    parser.add_argument('--device', default='', help='cuda device, e.g. 0, or cpu')
+    return parser.parse_args()
 
-    # 蓝 色盘 b,g,r
-    blue_color_plate = [255, 0, 0]
-    # 蓝 polygon图片
-    blue_image = np.array(polygon_blue_value_1 * blue_color_plate, np.uint8)
 
-    # 黄 色盘
-    yellow_color_plate = [0, 255, 255]
-    # 黄 polygon图片
-    yellow_image = np.array(polygon_yellow_value_2 * yellow_color_plate, np.uint8)
+def open_source(source):
+    if str(source).isdigit():
+        return cv2.VideoCapture(int(source))
+    return cv2.VideoCapture(source)
 
-    # 彩色图片（值范围 0-255）
-    color_polygons_image = blue_image + yellow_image
-    # 缩小尺寸，1920x1080->960x540
-    color_polygons_image = cv2.resize(color_polygons_image, (960, 540))
 
-    # list 与蓝色polygon重叠
-    list_overlapping_blue_polygon = []
+def build_counting_regions(frame_size):
+    mask_blue = np.zeros((SOURCE_MASK_SIZE[1], SOURCE_MASK_SIZE[0]), dtype=np.uint8)
+    mask_yellow = np.zeros_like(mask_blue)
 
-    # list 与黄色polygon重叠
-    list_overlapping_yellow_polygon = []
+    cv2.fillPoly(mask_blue, [np.array(BLUE_POLYGON, np.int32)], color=1)
+    cv2.fillPoly(mask_yellow, [np.array(YELLOW_POLYGON, np.int32)], color=2)
 
-    # 进入数量
-    down_count = 0
-    # 离开数量
-    up_count = 0
+    polygon_mask = cv2.resize(mask_blue + mask_yellow, frame_size, interpolation=cv2.INTER_NEAREST)
 
-    font_draw_number = cv2.FONT_HERSHEY_SIMPLEX
-    draw_text_postion = (int(960 * 0.01), int(540 * 0.05))
+    blue_image = np.zeros((*mask_blue.shape, 3), dtype=np.uint8)
+    yellow_image = np.zeros((*mask_yellow.shape, 3), dtype=np.uint8)
+    blue_image[mask_blue == 1] = (255, 0, 0)
+    yellow_image[mask_yellow == 2] = (0, 255, 255)
+    color_polygons = cv2.resize(blue_image + yellow_image, frame_size, interpolation=cv2.INTER_NEAREST)
 
-    # 初始化 yolov5
-    detector = Detector()
+    return polygon_mask, color_polygons
 
-    # 打开视频
-    capture = cv2.VideoCapture('./video/test2.mp4')
-    # capture = cv2.VideoCapture('/mnt/datasets/datasets/towncentre/TownCentreXVID.avi')
+
+def counting_point(bbox, frame_size, y_offset_ratio):
+    x1, y1, x2, y2 = bbox
+    x = int((x1 + x2) * 0.5)
+    y = int(y1 + (y2 - y1) * y_offset_ratio)
+    x = max(0, min(frame_size[0] - 1, x))
+    y = max(0, min(frame_size[1] - 1, y))
+    return x, y
+
+
+def update_counts(tracked_boxes, polygon_mask, frame_size, y_offset_ratio, state):
+    active_ids = set()
+
+    for x1, y1, x2, y2, label, track_id in tracked_boxes:
+        active_ids.add(track_id)
+        x, y = counting_point((x1, y1, x2, y2), frame_size, y_offset_ratio)
+        region = int(polygon_mask[y, x])
+
+        if region == 1:
+            state['blue_ids'].add(track_id)
+            if track_id in state['yellow_ids'] and track_id not in state['counted_up']:
+                state['up_count'] += 1
+                state['counted_up'].add(track_id)
+                state['yellow_ids'].discard(track_id)
+                print(f'class: {label} | id: {track_id} | UP | total up: {state["up_count"]}')
+
+        elif region == 2:
+            state['yellow_ids'].add(track_id)
+            if track_id in state['blue_ids'] and track_id not in state['counted_down']:
+                state['down_count'] += 1
+                state['counted_down'].add(track_id)
+                state['blue_ids'].discard(track_id)
+                print(f'class: {label} | id: {track_id} | DOWN | total down: {state["down_count"]}')
+
+    state['blue_ids'].intersection_update(active_ids)
+    state['yellow_ids'].intersection_update(active_ids)
+
+
+def draw_status(frame, down_count, up_count):
+    text = f'DOWN: {down_count}  UP: {up_count}'
+    cv2.putText(
+        frame,
+        text,
+        (int(frame.shape[1] * 0.01), int(frame.shape[0] * 0.06)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return frame
+
+
+def create_writer(save_path, capture, frame_size):
+    if not save_path:
+        return None
+
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 0:
+        fps = 25
+
+    Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    return cv2.VideoWriter(save_path, fourcc, fps, frame_size)
+
+
+def main():
+    args = parse_args()
+    frame_size = (args.frame_width, args.frame_height)
+
+    polygon_mask, color_polygons_image = build_counting_regions(frame_size)
+    detector = Detector(
+        weights=args.weights,
+        img_size=args.img_size,
+        conf_thres=args.conf_thres,
+        iou_thres=args.iou_thres,
+        classes=args.classes,
+        device=args.device,
+    )
+
+    capture = open_source(args.source)
+    if not capture.isOpened():
+        raise RuntimeError(f'Cannot open video source: {args.source}')
+
+    writer = create_writer(args.save_path, capture, frame_size)
+    state = {
+        'blue_ids': set(),
+        'yellow_ids': set(),
+        'counted_up': set(),
+        'counted_down': set(),
+        'down_count': 0,
+        'up_count': 0,
+    }
 
     while True:
-        # 读取每帧图片
-        _, im = capture.read()
-        if im is None:
+        ok, frame = capture.read()
+        if not ok or frame is None:
             break
 
-        # 缩小尺寸，1920x1080->960x540
-        im = cv2.resize(im, (960, 540))
+        frame = cv2.resize(frame, frame_size)
+        detections = detector.detect(frame)
 
-        list_bboxs = []
-        bboxes = detector.detect(im)
-
-        # 如果画面中 有bbox
-        if len(bboxes) > 0:
-            list_bboxs = tracker.update(bboxes, im)
-
-            # 画框
-            # 撞线检测点，(x1，y1)，y方向偏移比例 0.0~1.0
-            output_image_frame = tracker.draw_bboxes(im, list_bboxs, line_thickness=None)
-            pass
+        if detections:
+            tracked_boxes = tracker.update(detections, frame)
+            output_frame = tracker.draw_bboxes(frame.copy(), tracked_boxes, line_thickness=None)
         else:
-            # 如果画面中 没有bbox
-            output_image_frame = im
-        pass
+            tracked_boxes = []
+            output_frame = frame.copy()
 
-        # 输出图片
-        #output_image_frame = cv2.add(output_image_frame, color_polygons_image)
+        if args.show_polygons:
+            output_frame = cv2.addWeighted(output_frame, 0.75, color_polygons_image, 0.25, 0)
 
-        if len(list_bboxs) > 0:
-            # ----------------------判断撞线----------------------
-            for item_bbox in list_bboxs:
-                x1, y1, x2, y2, label, track_id = item_bbox
-
-                # 撞线检测点，(x1，y1)，y方向偏移比例 0.0~1.0
-                y1_offset = int(y1 + ((y2 - y1) * 0.6))
-
-                # 撞线的点
-                y = y1_offset
-                x = x1
-
-                if polygon_mask_blue_and_yellow[y, x] == 1:
-                    # 如果撞 蓝polygon
-                    if track_id not in list_overlapping_blue_polygon:
-                        list_overlapping_blue_polygon.append(track_id)
-                    pass
-
-                    # 判断 黄polygon list 里是否有此 track_id
-                    # 有此 track_id，则 认为是 外出方向
-                    if track_id in list_overlapping_yellow_polygon:
-                        # 外出+1
-                        up_count += 1
-
-                        print(f'类别: {label} | id: {track_id} | 上行撞线 | 上行撞线总数: {up_count} | 上行id列表: {list_overlapping_yellow_polygon}')
-
-                        # 删除 黄polygon list 中的此id
-                        list_overlapping_yellow_polygon.remove(track_id)
-
-                        pass
-                    else:
-                        # 无此 track_id，不做其他操作
-                        pass
-
-                elif polygon_mask_blue_and_yellow[y, x] == 2:
-                    # 如果撞 黄polygon
-                    if track_id not in list_overlapping_yellow_polygon:
-                        list_overlapping_yellow_polygon.append(track_id)
-                    pass
-
-                    # 判断 蓝polygon list 里是否有此 track_id
-                    # 有此 track_id，则 认为是 进入方向
-                    if track_id in list_overlapping_blue_polygon:
-                        # 进入+1
-                        down_count += 1
-
-                        print(f'类别: {label} | id: {track_id} | 下行撞线 | 下行撞线总数: {down_count} | 下行id列表: {list_overlapping_blue_polygon}')
-
-                        # 删除 蓝polygon list 中的此id
-                        list_overlapping_blue_polygon.remove(track_id)
-
-                        pass
-                    else:
-                        # 无此 track_id，不做其他操作
-                        pass
-                    pass
-                else:
-                    pass
-                pass
-
-            pass
-
-            # ----------------------清除无用id----------------------
-            list_overlapping_all = list_overlapping_yellow_polygon + list_overlapping_blue_polygon
-            for id1 in list_overlapping_all:
-                is_found = False
-                for _, _, _, _, _, bbox_id in list_bboxs:
-                    if bbox_id == id1:
-                        is_found = True
-                        break
-                    pass
-                pass
-
-                if not is_found:
-                    # 如果没找到，删除id
-                    if id1 in list_overlapping_yellow_polygon:
-                        list_overlapping_yellow_polygon.remove(id1)
-                    pass
-                    if id1 in list_overlapping_blue_polygon:
-                        list_overlapping_blue_polygon.remove(id1)
-                    pass
-                pass
-            list_overlapping_all.clear()
-            pass
-
-            # 清空list
-            list_bboxs.clear()
-
-            pass
+        if tracked_boxes:
+            update_counts(tracked_boxes, polygon_mask, frame_size, args.y_offset_ratio, state)
         else:
-            # 如果图像中没有任何的bbox，则清空list
-            list_overlapping_blue_polygon.clear()
-            list_overlapping_yellow_polygon.clear()
-            pass
-        pass
+            state['blue_ids'].clear()
+            state['yellow_ids'].clear()
 
-        text_draw = 'DOWN: ' + str(down_count) + \
-                    ' , UP: ' + str(up_count)
-        output_image_frame = cv2.putText(img=output_image_frame, text=text_draw,
-                                         org=draw_text_postion,
-                                         fontFace=font_draw_number,
-                                         fontScale=1, color=(255, 255, 255), thickness=2)
+        output_frame = draw_status(output_frame, state['down_count'], state['up_count'])
 
-        cv2.imshow('demo', output_image_frame)
-        cv2.waitKey(100)
+        if writer is not None:
+            writer.write(output_frame)
 
-        pass
-    pass
+        if not args.no_display:
+            cv2.imshow('YOLOv5 + DeepSORT', output_frame)
+            if cv2.waitKey(1) & 0xFF in (27, ord('q')):
+                break
 
-    #capture.release()
-    #cv2.destroyAllWindows()
+    capture.release()
+    if writer is not None:
+        writer.release()
+    if not args.no_display:
+        cv2.destroyAllWindows()
+
+
+if __name__ == '__main__':
+    main()

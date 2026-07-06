@@ -9,17 +9,23 @@ from utils.torch_utils import select_device
 
 class Detector:
 
-    def __init__(self):
-        self.img_size = 640
-        self.threshold = 0.3
+    def __init__(self, weights='./weights/yolov5m.pt', img_size=640,
+                 conf_thres=0.3, iou_thres=0.4, classes=None, device=''):
+        self.img_size = img_size
+        self.threshold = conf_thres
+        self.iou_thres = iou_thres
         self.stride = 1
+        self.classes = classes or ['person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck']
 
-        self.weights = './weights/yolov5m.pt'
+        self.weights = weights
 
-        self.device = select_device('0' if torch.cuda.is_available() else 'cpu')
+        device = device or ('0' if torch.cuda.is_available() else 'cpu')
+        self.device = select_device(device)
+        self.half = self.device.type != 'cpu'
         model = attempt_load(self.weights, map_location=self.device)
         model.to(self.device).eval()
-        model.half()
+        if self.half:
+            model.half()
 
         self.m = model
         self.names = model.module.names if hasattr(
@@ -32,7 +38,7 @@ class Detector:
         img = img[:, :, ::-1].transpose(2, 0, 1)
         img = np.ascontiguousarray(img)
         img = torch.from_numpy(img).to(self.device)
-        img = img.half()
+        img = img.half() if self.half else img.float()
         img /= 255.0
         if img.ndimension() == 3:
             img = img.unsqueeze(0)
@@ -45,7 +51,7 @@ class Detector:
 
         pred = self.m(img, augment=False)[0]
         pred = pred.float()
-        pred = non_max_suppression(pred, self.threshold, 0.4)
+        pred = non_max_suppression(pred, self.threshold, self.iou_thres)
 
         boxes = []
         for det in pred:
@@ -56,12 +62,12 @@ class Detector:
 
                 for *x, conf, cls_id in det:
                     lbl = self.names[int(cls_id)]
-                    if lbl not in ['person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck']:
+                    if lbl not in self.classes:
                         continue
                     pass
                     x1, y1 = int(x[0]), int(x[1])
                     x2, y2 = int(x[2]), int(x[3])
                     boxes.append(
-                        (x1, y1, x2, y2, lbl, conf))
+                        (x1, y1, x2, y2, lbl, float(conf)))
 
         return boxes
